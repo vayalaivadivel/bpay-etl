@@ -51,7 +51,7 @@ resource "aws_ecs_task_definition" "airflow" {
 
   cpu = 1024
 
-  memory = 2048
+  memory = 4096
 
   execution_role_arn = var.ecs_task_execution_role_arn
   task_role_arn      = var.ecs_task_role_arn
