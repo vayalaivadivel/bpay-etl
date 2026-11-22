@@ -1,199 +1,160 @@
+import base64
 import json
 import logging
-import re
-import shutil
-import subprocess
+import xml.etree.ElementTree as ET
 
 from datetime import datetime, timedelta
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 from airflow import DAG
+from airflow.hooks.base import BaseHook
 from airflow.operators.python import PythonOperator
 
 
 logger = logging.getLogger(__name__)
 
-AWS_REGION = "ap-south-1"
-
-ECS_CLUSTER = "bpay-etl-ecs-dev"
-HOP_SERVICE = "bpay-etl-hop-service-dev"
-HOP_CONTAINER = "bpay-etl-hop"
+HOP_CONNECTION_ID = "hop_server"
 
 WORKFLOW_PATH = "/files/workflows/replicated_to_unified.hwf"
-PROJECT_NAME = "card-rewards-etl"
 
 EXECUTION_TIMEOUT_SECONDS = 7100
 
 
-def run_command(command, timeout=60):
-    """Execute a local command and return its output."""
+def get_hop_connection_details():
+    """Read Hop Server URL and credentials from Airflow connection."""
 
-    result = subprocess.run(
-        command,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    connection = BaseHook.get_connection(HOP_CONNECTION_ID)
 
-    output = (result.stdout or "") + (result.stderr or "")
+    base_url = connection.host.rstrip("/")
 
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Command failed with exit code {result.returncode}: "
-            f"{output}"
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"http://{base_url}"
+
+    parsed = urlsplit(base_url)
+
+    if connection.port:
+        netloc = f"{parsed.hostname}:{connection.port}"
+        if parsed.username:
+            netloc = f"{parsed.username}:{parsed.password}@{netloc}"
+
+        base_url = urlunsplit(
+            (
+                parsed.scheme,
+                netloc,
+                parsed.path,
+                parsed.query,
+                parsed.fragment,
+            )
         )
 
-    return output
+    credentials = base64.b64encode(
+        f"{connection.login}:{connection.password}".encode()
+    ).decode()
+
+    return base_url, credentials
+
+
+def parse_hop_response(response_body):
+    """Parse Hop Server JSON or XML response."""
+
+    try:
+        return json.loads(response_body)
+    except json.JSONDecodeError:
+        pass
+
+    try:
+        root = ET.fromstring(response_body)
+
+        return {
+            child.tag: child.text
+            for child in root
+        }
+
+    except ET.ParseError:
+        raise RuntimeError(
+            f"Unable to parse Hop response: {response_body}"
+        )
 
 
 def execute_replicated_to_unified():
 
-    # Verify required executables inside the Airflow container.
-    for executable in ("aws", "session-manager-plugin"):
-        if shutil.which(executable) is None:
-            raise RuntimeError(
-                f"Required executable not found in Airflow container: "
-                f"{executable}"
-            )
+    base_url, credentials = get_hop_connection_details()
 
-    logger.info("Discovering the running Hop ECS task")
+    # Hop Server REST API: execute workflow from server-side file.
+    endpoint = f"{base_url}/hop/execWorkflow"
 
-    # Discover the current running Hop task.
-    list_command = [
-        "aws",
-        "ecs",
-        "list-tasks",
-        "--cluster", ECS_CLUSTER,
-        "--service-name", HOP_SERVICE,
-        "--desired-status", "RUNNING",
-        "--region", AWS_REGION,
-        "--output", "json",
-    ]
+    parameters = {
+        "workflow": WORKFLOW_PATH,
+        "level": "Basic",
+        "json": "Y",
+    }
 
-    task_response = json.loads(run_command(list_command))
-    task_arns = task_response.get("taskArns", [])
+    url = f"{endpoint}?{urlencode(parameters)}"
 
-    if len(task_arns) != 1:
-        raise RuntimeError(
-            f"Expected exactly one running Hop task, "
-            f"but found {len(task_arns)}: {task_arns}"
-        )
-
-    hop_task_arn = task_arns[0]
-
-    logger.info("Discovered Hop task: %s", hop_task_arn)
-
-    # Verify the expected container is running.
-    describe_command = [
-        "aws",
-        "ecs",
-        "describe-tasks",
-        "--cluster", ECS_CLUSTER,
-        "--tasks", hop_task_arn,
-        "--region", AWS_REGION,
-        "--output", "json",
-    ]
-
-    describe_response = json.loads(run_command(describe_command))
-    tasks = describe_response.get("tasks", [])
-
-    if len(tasks) != 1:
-        raise RuntimeError(
-            f"Unable to describe Hop task: {hop_task_arn}"
-        )
-
-    containers = tasks[0].get("containers", [])
-
-    hop_container = next(
-        (
-            container
-            for container in containers
-            if container.get("name") == HOP_CONTAINER
-        ),
-        None,
+    request = Request(
+        url,
+        headers={
+            "Authorization": f"Basic {credentials}",
+            "Accept": "application/json",
+        },
+        method="GET",
     )
 
-    if not hop_container or hop_container.get("lastStatus") != "RUNNING":
+    logger.info(
+        "Starting Replicated to Unified workflow through Hop REST API."
+    )
+    logger.info("Workflow path: %s", WORKFLOW_PATH)
+
+    try:
+        with urlopen(
+            request,
+            timeout=EXECUTION_TIMEOUT_SECONDS,
+        ) as response:
+
+            status_code = response.status
+            response_body = response.read().decode("utf-8")
+
+    except HTTPError as error:
+        error_body = error.read().decode("utf-8", errors="replace")
+
         raise RuntimeError(
-            f"Container {HOP_CONTAINER} is not running in task "
-            f"{hop_task_arn}"
+            f"Hop Server returned HTTP {error.code}: {error_body}"
+        ) from error
+
+    except URLError as error:
+        raise RuntimeError(
+            f"Unable to connect to Hop Server: {error}"
+        ) from error
+
+    logger.info("Hop HTTP Status: %s", status_code)
+    logger.info("Hop Response: %s", response_body)
+
+    if status_code != 200:
+        raise RuntimeError(
+            f"Hop workflow execution failed with HTTP {status_code}"
+        )
+
+    result = parse_hop_response(response_body)
+
+    execution_result = str(result.get("result", "")).upper()
+    message = result.get("message", "")
+
+    if execution_result != "OK":
+        raise RuntimeError(
+            f"Replicated to Unified workflow failed: {message or result}"
         )
 
     logger.info(
-        "Starting Hop workflow: project=%s, workflow=%s",
-        PROJECT_NAME,
-        WORKFLOW_PATH,
-    )
-
-    # Execute Hop CLI inside the running ECS container.
-    remote_command = (
-        f"cd /files || exit 1; "
-        f"/opt/hop/hop-run.sh "
-        f"-j {PROJECT_NAME} "
-        f"-f {WORKFLOW_PATH}; "
-        f"rc=$?; "
-        f"echo HOP_EXIT_CODE=$rc; "
-        f"exit 0"
-    )
-
-    execute_command = [
-        "aws",
-        "ecs",
-        "execute-command",
-        "--cluster", ECS_CLUSTER,
-        "--task", hop_task_arn,
-        "--container", HOP_CONTAINER,
-        "--region", AWS_REGION,
-        "--interactive",
-        "--command", f"/bin/sh -c '{remote_command}'",
-    ]
-
-    result = subprocess.run(
-        execute_command,
-        capture_output=True,
-        text=True,
-        timeout=EXECUTION_TIMEOUT_SECONDS,
-        check=False,
-    )
-
-    output = (result.stdout or "") + (result.stderr or "")
-
-    logger.info("Hop ECS Exec output:\n%s", output)
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"ECS Exec failed with exit code {result.returncode}: "
-            f"{output}"
-        )
-
-    # Read the actual Hop CLI exit code from the remote container.
-    matches = re.findall(
-        r"HOP_EXIT_CODE=(\d+)",
-        output,
-    )
-
-    if not matches:
-        raise RuntimeError(
-            "Hop execution exit-code marker was not found. "
-            "Unable to confirm workflow completion."
-        )
-
-    hop_exit_code = int(matches[-1])
-
-    if hop_exit_code != 0:
-        raise RuntimeError(
-            f"Replicated to Unified Hop workflow failed "
-            f"with exit code {hop_exit_code}"
-        )
-
-    logger.info(
-        "Replicated to Unified workflow completed successfully."
+        "Replicated to Unified workflow completed successfully: %s",
+        message,
     )
 
 
 with DAG(
     dag_id="replicated_to_unified_dag",
-    description="Manually execute Replicated to Unified ETL through Apache Hop ECS Exec",
+    description="Manually execute Replicated to Unified ETL through Apache Hop REST API",
     start_date=datetime(2026, 1, 1),
     schedule=None,
     catchup=False,
@@ -207,6 +168,7 @@ with DAG(
         "hop",
         "replicated",
         "unified",
+        "rest-api",
     ],
 ) as dag:
 
