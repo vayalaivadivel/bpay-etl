@@ -1,11 +1,13 @@
 ### Updated architecture diagram
 
-The latest architecture diagram includes Route 53 public DNS hosting for both application endpoints:
+The verified DEV endpoints are exposed through Route 53 and the Application Load Balancer:
 
-- `airflow-vayalai.in` → ALB → Airflow ECS service (`/airflow/*`)
-- `hop-vayalai.in` → ALB → Apache Hop ECS service (`/hop/*`)
+- `http://dev-airflow.vayalai.in` → ALB → Airflow ECS Fargate service
+- `http://dev-hop.vayalai.in` → ALB → Apache Hop ECS Fargate service
 
-Replace `assets/ARCHITECTURE.png` in the repository with the updated diagram supplied alongside this README.
+Both hostnames resolve to the DEV ALB. The applications were verified reachable over HTTP. Do not assume HTTPS is enabled until an HTTPS listener and certificate are configured.
+
+The current architecture diagram is `assets/ARCHITECTURE-LATEST.png`.
 
 # BPAY ETL --- Enterprise Data Migration & Unified Analytics Platform
 
@@ -28,7 +30,7 @@ UNIFIED dimensional warehouse for reporting and analytics.
     orchestration.
 -   **Amazon ECS Fargate:** Runs the Apache Hop and Apache Airflow
     services.
--   **Apache Airflow:** Supports DAG-based scheduling and orchestration.
+-   **Apache Airflow:** Supports DAG-based orchestration. The `replicated_to_unified_dag` is manually triggered from the Airflow UI and invokes the Hop workflow inside the running Hop ECS task through ECS Exec.
 -   **Terraform:** Provisions AWS infrastructure.
 -   **GitHub Actions:** Automates infrastructure, Liquibase, DMS, Hop
     deployment, ETL execution, and verification.
@@ -244,15 +246,31 @@ Apache Hop implements the two data transformation stages.
 
 Workflow: `.github/workflows/hop-etl.yml`
 
-  Execution input           Behaviour
-  ------------------------- ----------------------------------
-  `raw_to_replicated`       Runs RAW-to-REPLICATED ETL
-  `replicated_to_unified`   Runs REPLICATED-to-UNIFIED ETL
-  `all`                     Runs both ETL stages in sequence
+| Execution input | Behaviour |
+|---|---|
+| `raw_to_replicated` | Runs RAW-to-REPLICATED ETL |
+| `replicated_to_unified` | Runs REPLICATED-to-UNIFIED ETL |
+| `all` | Runs both ETL stages in sequence |
 
-The master workflow calls the two ETL modes as separate jobs. This
-provides independent job status and makes it easier to identify which
-ETL stage failed.
+The standalone Hop workflow remains available for independent execution. In the current DEV operating sequence, the master pipeline runs RAW-to-REPLICATED, while REPLICATED-to-UNIFIED is executed separately from Airflow using `replicated_to_unified_dag`.
+
+### 4.4 Airflow-triggered REPLICATED to UNIFIED execution
+
+DAG: `replicated_to_unified_dag`  
+DAG source: `airflow-orchestration/dags/replicated_to_unified_dag.py`  
+Deployment workflow: `.github/workflows/airflow-deploy.yml`
+
+The DAG is manually triggered from the Airflow UI. Its task:
+
+1. Uses AWS CLI to find a running task in `bpay-etl-hop-service-dev`.
+2. Invokes ECS Exec against the `bpay-etl-hop` container.
+3. Runs the existing Hop workflow:
+   `/opt/hop/hop-run.sh -j card-rewards-etl -f /files/workflows/replicated_to_unified.hwf`
+4. Propagates the remote command's exit status so a failed Hop execution fails the Airflow task.
+
+The Airflow image includes AWS CLI v2 and the AWS Session Manager plugin, and the Airflow and Hop ECS task roles include the permissions needed for ECS Exec. The DAG uses the existing Hop workflow and does not register or execute it through the Hop REST API.
+
+**Operational sequence:** Complete the master pipeline through RAW-to-REPLICATED first. Then manually trigger `replicated_to_unified_dag` from Airflow. Avoid running the same REPLICATED-to-UNIFIED load concurrently through another execution path.
 
 ------------------------------------------------------------------------
 
@@ -265,20 +283,25 @@ The end-to-end entry point is:
 It is manually triggered from GitHub Actions with an environment input:
 `dev`, `staging`, or `prod`.
 
-### 5.1 Seven-stage execution sequence
+### 5.1 Current execution sequence
 
-``` mermaid
+The current operating sequence separates the manually triggered Airflow load from the master pipeline:
+
+```mermaid
 flowchart TD
     A[1. Infrastructure Setup<br/>Terraform apply]
     B[2. Liquibase Deployment<br/>Database changes]
     C[3. DMS Execution<br/>Full Load and CDC readiness]
     D[4. Apache Hop Deployment<br/>ECS service deployment]
-    E[5. RAW to REPLICATED ETL]
-    F[6. REPLICATED to UNIFIED ETL]
-    G[7. Unified Warehouse Verification<br/>Nine tables and row counts]
+    E[5. RAW to REPLICATED ETL<br/>Master pipeline]
+    F[6. REPLICATED to UNIFIED ETL<br/>Manual Airflow DAG trigger]
+    G[7. Unified Warehouse Verification<br/>Manual SQL verification]
 
-    A --> B --> C --> D --> E --> F --> G
+    A --> B --> C --> D --> E
+    E --> F --> G
 ```
+
+Stages 1–5 are executed by the master pipeline. After it completes successfully, trigger `replicated_to_unified_dag` in Airflow for stage 6. Verify the nine unified tables after the DAG succeeds. The Airflow-triggered stage is not automatically run by the current master-pipeline execution.
 
 ### 5.2 Stage-by-stage execution and verification
 
@@ -337,8 +360,7 @@ flowchart TD
                                                                        are displayed
   ----------------------------------------------------------------------------------------
 
-The jobs are linked using GitHub Actions `needs` dependencies. If a
-stage fails, downstream stages that depend on it do not run.
+The jobs within the master workflow are linked using GitHub Actions `needs` dependencies. If a stage fails, downstream jobs that depend on it do not run. The Airflow DAG is a separate manual operation after the master pipeline completes.
 
 ### 5.3 How to trigger the master workflow
 
@@ -445,6 +467,8 @@ or load timing apply; investigate unexplained differences.
 
 ### 6.5 UNIFIED warehouse verification
 
+After the Airflow DAG succeeds, check the nine target tables. In the DEV validation run associated with release `v1.0.0`, all nine tables were populated with 1,480 records in total. These are observed results from that run, not fixed expected counts for every future execution.
+
 Check the nine target tables:
 
 ``` sql
@@ -544,7 +568,7 @@ and troubleshooting.
 
   `hop-etl.yml`                       Selectable Hop ETL execution
 
-  `airflow-deploy.yml`                Airflow ECS deployment
+  `airflow-deploy.yml`                Airflow ECS image build and deployment
 
   `bootstrap.yml`                     Initial/bootstrap operations
 
@@ -599,21 +623,16 @@ separate from the current master workflow.
 
 ### Public DNS and application access — Amazon Route 53
 
-Amazon Route 53 hosts the public DNS records used to access the Airflow and Apache Hop web interfaces.
+The verified DEV public endpoints are:
 
-| Public hostname | Application | Routing |
+| Public hostname | Application | URL |
 |---|---|---|
-| `airflow-vayalai.in` | Apache Airflow UI | Route 53 record → Application Load Balancer (ALB) → `/airflow/*` path rule → Airflow ECS service |
-| `hop-vayalai.in` | Apache Hop UI / platform endpoint | Route 53 record → Application Load Balancer (ALB) → `/hop/*` path rule → Hop ECS service |
+| `dev-airflow.vayalai.in` | Apache Airflow UI | `http://dev-airflow.vayalai.in` |
+| `dev-hop.vayalai.in` | Apache Hop UI / status endpoint | `http://dev-hop.vayalai.in` |
 
-The ALB performs path-based routing to the corresponding ECS Fargate service. Route 53 provides public DNS resolution; it does not itself host the applications. The ALB and application services handle the incoming web traffic.
+Both DEV hostnames resolve to the same Application Load Balancer. The ALB forwards traffic to the corresponding ECS Fargate target group. Route 53 provides DNS resolution; it does not host the applications.
 
-Use HTTPS URLs when the corresponding listener, certificate, and DNS configuration are enabled:
-
-- Airflow: `https://airflow-vayalai.in`
-- Apache Hop: `https://hop-vayalai.in`
-
-If HTTPS has not yet been configured for an environment, use the actual scheme and hostname exposed by that environment. Do not assume that a DNS record alone enables HTTPS.
+**Protocol note:** The DEV endpoints were verified over HTTP. HTTPS was not available during the release validation; configure an HTTPS listener and certificate before documenting or using HTTPS URLs.
 
 ### Terraform state
 
@@ -645,9 +664,16 @@ Docker-related files.
 ### Apache Airflow
 
 Apache Airflow runs separately as an ECS Fargate service and supports
-DAG-based scheduling and orchestration. It is deployed by
-`airflow-deploy.yml` and is not one of the seven stages in the current
-master workflow.
+DAG-based orchestration. It is deployed by
+`.github/workflows/airflow-deploy.yml` and is not automatically invoked
+as part of the master-pipeline run.
+
+The `replicated_to_unified_dag` DAG is manually triggered after the
+master pipeline has completed RAW-to-REPLICATED processing. It uses AWS
+ECS Exec to run the existing Hop workflow in the running Hop container.
+The Airflow deployment installs AWS CLI v2, the Session Manager plugin,
+and `util-linux` (for the `script` command used to preserve the remote
+command exit status).
 
 ------------------------------------------------------------------------
 
@@ -735,14 +761,29 @@ Directory contents may evolve as the project develops.
 
 ------------------------------------------------------------------------
 
-## 13. Future Enhancements
+## 13. Release baseline and future enhancements
+
+### Release v1.0.0
+
+The `v1.0.0` Git tag records the successful BPAY-ETL implementation
+validated on 28 November 2026.
+
+-   Commit: `b17dfb4` — `Implement ECS Exec for replicated to unified Airflow DAG`
+-   Master pipeline completed successfully through RAW-to-REPLICATED.
+-   Airflow manually triggered `replicated_to_unified_dag`.
+-   ECS Exec successfully invoked the existing Hop workflow in the Hop
+    ECS container.
+-   All nine unified warehouse tables were populated and manually
+    verified, with 1,480 records in total for that validation run.
+
+### Future enhancements
 
 Potential improvements include:
 
 -   HTTPS with AWS Certificate Manager.
+-   Automated SQL row-count verification as a downstream Airflow task.
 -   More comprehensive data-quality and source-to-target reconciliation
     checks.
--   Automated source-to-target row-count validation.
 -   Improved failure notifications and operational dashboards.
 -   More granular IAM permissions and secret management.
 -   Controlled promotion and approval gates between DEV, STAGING, and
